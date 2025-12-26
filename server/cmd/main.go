@@ -44,6 +44,7 @@ Client 启动，通过 Discovery 接口拉取目标服务的地址列表，并�
 import (
 	"corerpc/server/transport"
 	"fmt"
+	"io"
 	"log" // TODO 替换为框架的log
 	"net"
 )
@@ -61,18 +62,23 @@ func main() {
 	}
 	mux := transport.NewMux(l)
 
-	// 2. 定义matcher
-	httpListener := mux.Match(func(data []byte) bool {
-		s := string(data)
-		// TODO 完整的嗅探 HTTP 协议
-		return len(s) >= 3 && (s[:3] == "GET" || s[:4] == "POST")
+	// 2. 定义matcher (使用高性能 MatchReader API)
+	httpListener := mux.MatchReader(func(r io.Reader) bool {
+		buf := make([]byte, 4)
+		n, _ := io.ReadFull(r, buf)
+		if n < 3 {
+			return false
+		}
+		s := string(buf[:n])
+		return s[:3] == "GET" || s[:4] == "POST"
 	}, "HTTP")
 
 	// todo grpc 协议
-	customListener := mux.Match(func(data []byte) bool {
-		// 假设前两个字节是 HI
-		s := string(data)
-		return len(data) >= 2 && s[:2] == "HI"
+	customListener := mux.MatchReader(func(r io.Reader) bool {
+		// 只需读取前两个字节判断是否为 HI
+		buf := make([]byte, 2)
+		n, _ := io.ReadFull(r, buf)
+		return n == 2 && string(buf) == "HI"
 	}, "custom")
 
 	//3 启动不同的协议的server，然后监听virtualListener的转发

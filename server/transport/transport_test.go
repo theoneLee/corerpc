@@ -8,8 +8,8 @@ import (
 	"time"
 )
 
-// 测试 BufferedConn 的无损读取特性
-func TestBufferedConn_LosslessRead(t *testing.T) {
+// 测试 SniffConn 的无损读取特性
+func TestSniffConn_LosslessRead(t *testing.T) {
 	// 使用 net.Pipe 模拟网络连接
 	client, server := net.Pipe()
 	defer client.Close()
@@ -20,25 +20,27 @@ func TestBufferedConn_LosslessRead(t *testing.T) {
 		client.Write(testData)
 	}()
 
-	bc := NewBufferedConn(server)
+	sc := &SniffConn{Conn: server}
 
-	// 1. 先 Peek 5 个字节
-	peeked, err := bc.Peek(5)
+	// 1. 嗅探阶段：通过 sniffReader 读取 5 个字节
+	reader := sc.newSniffReader()
+	peeked := make([]byte, 5)
+	n, err := io.ReadFull(reader, peeked)
 	if err != nil {
-		t.Fatalf("Peek failed: %v", err)
+		t.Fatalf("Sniff read failed: %v", err)
 	}
-	if string(peeked) != "HELLO" {
-		t.Errorf("Expected HELLO, got %s", string(peeked))
+	if string(peeked[:n]) != "HELLO" {
+		t.Errorf("Expected HELLO, got %s", string(peeked[:n]))
 	}
 
-	// 2. 再 Read 全部数据
+	// 2. 再通过 SniffConn.Read 读取全部数据（应包含已嗅探的数据）
 	buf := make([]byte, len(testData))
-	n, err := io.ReadFull(bc, buf)
+	n, err = io.ReadFull(sc, buf)
 	if err != nil {
 		t.Fatalf("Read failed: %v", err)
 	}
 
-	// 验证 Read 出来的数据是否包含了 Peek 过的数据
+	// 验证 Read 出来的数据是否包含了嗅探过的数据
 	if string(buf[:n]) != string(testData) {
 		t.Errorf("Data loss! Expected %s, got %s", string(testData), string(buf[:n]))
 	}
@@ -47,13 +49,14 @@ func TestBufferedConn_LosslessRead(t *testing.T) {
 // 测试 Mux 的分发逻辑
 func TestMux_Dispatch(t *testing.T) {
 	// 启动一个真实的本地临时监听器
-	ln, err := net.Listen("tcp", "127.0.0.1:10001")
+	ln, err := net.Listen("tcp", "127.0.0.1:0") // 使用 :0 自动分配端口
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer ln.Close()
 	mux := NewMux(ln)
 
-	// 注册两个协议
+	// 注册两个协议（使用兼容的 BytesMatcher API）
 	httpL := mux.Match(func(data []byte) bool {
 		return len(data) >= 3 && string(data[:3]) == "GET"
 	}, "HTTP")
@@ -63,7 +66,10 @@ func TestMux_Dispatch(t *testing.T) {
 
 	// 启动 Mux 服务
 	go mux.Serve()
-	log.Printf("1111111")
+	log.Printf("Mux started on %s", ln.Addr())
+
+	httpMatched := make(chan bool, 1)
+	customMatched := make(chan bool, 1)
 
 	go func() {
 		for {
@@ -81,6 +87,7 @@ func TestMux_Dispatch(t *testing.T) {
 				t.Errorf("Expected GET, got %s", string(buf))
 			}
 			accepted.Close()
+			httpMatched <- true
 		}
 	}()
 
@@ -98,35 +105,42 @@ func TestMux_Dispatch(t *testing.T) {
 				t.Errorf("Expected HI, got %s", string(buf))
 			}
 			accepted.Close()
+			customMatched <- true
 		}
 	}()
-
-	log.Printf("22222")
 
 	t.Run("Match HTTP", func(t *testing.T) {
 		// 模拟客户端发送 HTTP 请求
 		conn, err := net.Dial("tcp", ln.Addr().String())
 		if err != nil {
-			t.Errorf("dial err %v", err)
+			t.Fatalf("dial err %v", err)
 		}
+		defer conn.Close()
 		conn.Write([]byte("GET /index.html HTTP/1.1\r\n"))
-		// rsp := make([]byte, 1024)
-		// n, _ := conn.Read(rsp)
-		// t.Logf("http rsp:%s", string(rsp[:n]))
-		time.Sleep(time.Second)
+
+		select {
+		case <-httpMatched:
+			// 成功匹配
+		case <-time.After(2 * time.Second):
+			t.Error("HTTP should have been matched")
+		}
 	})
 
 	t.Run("Match Custom", func(t *testing.T) {
 		// 模拟客户端发送自定义协议
 		conn, err := net.Dial("tcp", ln.Addr().String())
 		if err != nil {
-			t.Errorf("dial err %v", err)
+			t.Fatalf("dial err %v", err)
 		}
+		defer conn.Close()
 		conn.Write([]byte("HI SERVER"))
-		// rsp := make([]byte, 1024)
-		// n, _ := conn.Read(rsp)
-		// t.Logf("custom rsp:%s", string(rsp[:n]))
-		time.Sleep(time.Second)
+
+		select {
+		case <-customMatched:
+			// 成功匹配
+		case <-time.After(2 * time.Second):
+			t.Error("Custom protocol should have been matched")
+		}
 	})
 
 	t.Run("No Match", func(t *testing.T) {
@@ -147,12 +161,59 @@ func TestMux_Dispatch(t *testing.T) {
 		select {
 		case <-done:
 			// 成功：连接被关闭了
-		case <-time.After(1000 * time.Millisecond):
+		case <-time.After(2 * time.Second):
 			t.Error("Connection should have been closed by mux")
 		}
 	})
+}
 
-	time.Sleep(time.Second)
+// 测试高性能 MatchReader API
+func TestMux_MatchReader(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	mux := NewMux(ln)
+
+	// 使用高性能 io.Reader 风格的 matcher
+	// 只读取需要的字节数
+	httpL := mux.MatchReader(func(r io.Reader) bool {
+		buf := make([]byte, 3)
+		n, _ := io.ReadFull(r, buf)
+		return n == 3 && string(buf) == "GET"
+	}, "HTTP")
+
+	go mux.Serve()
+
+	matched := make(chan bool, 1)
+	go func() {
+		accepted, err := httpL.Accept()
+		if err != nil {
+			return
+		}
+		// 验证可以读取完整数据
+		buf := make([]byte, 26)
+		n, _ := io.ReadFull(accepted, buf)
+		if string(buf[:n]) == "GET /index.html HTTP/1.1\r\n" {
+			matched <- true
+		}
+		accepted.Close()
+	}()
+
+	conn, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	conn.Write([]byte("GET /index.html HTTP/1.1\r\n"))
+
+	select {
+	case <-matched:
+		// OK
+	case <-time.After(2 * time.Second):
+		t.Error("Should have matched with MatchReader")
+	}
 }
 
 // 测试虚拟监听器的关闭行为
