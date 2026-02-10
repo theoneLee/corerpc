@@ -39,7 +39,7 @@ func (m *Mux) SetReadTimeout(t time.Duration) {
 	m.readTimeout = t
 }
 
-// Match 注册一个使用 []byte 签名的匹配器（兼容旧API）
+// Match Deprecated 注册一个使用 []byte 签名的匹配器（兼容旧API）
 func (m *Mux) Match(matcher BytesMatcher, protoName string) net.Listener {
 	// 包装为 io.Reader 风格的 matcher
 	wrapped := func(r io.Reader) bool {

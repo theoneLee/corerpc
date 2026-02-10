@@ -49,6 +49,7 @@ import (
 	"net"
 )
 
+// TODO 用于将各个组件使用的demo，将主流程放到这里，后续再根据主流程进行一次抽象。作为server的行为。
 func main() {
 	// svr := NewServer()
 	// err := svr.Serve()

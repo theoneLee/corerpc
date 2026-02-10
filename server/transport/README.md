@@ -1,0 +1,1 @@
+处理底层的网络通信，屏蔽 TCP、UDP 或 Unix Domain Socket 的差异，并为上层提供统一的字节流读写能力。
