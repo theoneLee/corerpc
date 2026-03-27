@@ -3,11 +3,11 @@ package builtin
 
 import (
 	"context"
-	"fmt"
 	"log"
 	"time"
 
 	"github.com/didi/corerpc/filter"
+	"github.com/didi/corerpc/rpcerr"
 )
 
 // Logging returns a filter that logs each request/response.
@@ -25,7 +25,7 @@ func Recovery() filter.Filter {
 	return filter.FilterFunc(func(ctx context.Context, req interface{}, next filter.Handler) (rsp interface{}, err error) {
 		defer func() {
 			if r := recover(); r != nil {
-				err = fmt.Errorf("panic recovered: %v", r)
+				err = rpcerr.Newf(rpcerr.CodePanic, "panic recovered: %v", r)
 			}
 		}()
 		return next(ctx, req)

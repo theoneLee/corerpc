@@ -11,6 +11,7 @@ import (
 	"github.com/didi/corerpc/codec"
 	"github.com/didi/corerpc/filter"
 	"github.com/didi/corerpc/protocol/corerpc"
+	"github.com/didi/corerpc/rpcerr"
 	"github.com/didi/corerpc/transport"
 
 	"google.golang.org/protobuf/proto"
@@ -18,9 +19,9 @@ import (
 
 // Client sends RPCs to a CoreRPC server.
 type Client struct {
-	opts    Options
-	proto   *corerpc.Protocol
-	reqID   atomic.Uint32
+	opts  Options
+	proto *corerpc.Protocol
+	reqID atomic.Uint32
 }
 
 // New creates a new Client.
@@ -94,7 +95,7 @@ func (c *Client) Call(ctx context.Context, serviceName, methodName string, pbReq
 		return fmt.Errorf("client: decode response: %w", err)
 	}
 	if rsp.Err != "" {
-		return fmt.Errorf("client: server error: %s", rsp.Err)
+		return &rpcerr.Error{Code: rpcerr.Code(rsp.ErrCode), Message: rsp.Err}
 	}
 
 	if err := codec.DefaultSerializer.Unmarshal(rsp.Payload, pbRsp); err != nil {

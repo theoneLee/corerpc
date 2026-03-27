@@ -3,10 +3,12 @@ package goroutine
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 
 	"github.com/didi/corerpc/codec"
+	"github.com/didi/corerpc/rpcerr"
 	"github.com/didi/corerpc/transport"
 )
 
@@ -20,9 +22,13 @@ func New() *Transport {
 }
 
 func (t *Transport) ListenAndServe(ctx context.Context, opts transport.ServerTransportOptions) error {
-	ln, err := net.Listen("tcp", opts.Address)
-	if err != nil {
-		return fmt.Errorf("goroutine transport: listen %s: %w", opts.Address, err)
+	ln := opts.Listener
+	if ln == nil {
+		var err error
+		ln, err = net.Listen("tcp", opts.Address)
+		if err != nil {
+			return fmt.Errorf("goroutine transport: listen %s: %w", opts.Address, err)
+		}
 	}
 
 	go func() {
@@ -55,8 +61,12 @@ func (t *Transport) handleConn(ctx context.Context, conn net.Conn, handler trans
 		rspPayload, err := handler(ctx, msg.Payload)
 		var flags uint8
 		if err != nil {
-			flags = 0x01 // error flag
-			rspPayload = []byte(err.Error())
+			flags = 0x01
+			var re *rpcerr.Error
+			if !errors.As(err, &re) {
+				re = rpcerr.FromError(err)
+			}
+			rspPayload = rpcerr.Encode(re)
 		}
 
 		meta := codec.FrameMeta{

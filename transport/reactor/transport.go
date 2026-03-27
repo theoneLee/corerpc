@@ -14,6 +14,7 @@ package reactor
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"runtime"
@@ -21,6 +22,7 @@ import (
 	"sync/atomic"
 
 	"github.com/didi/corerpc/codec"
+	"github.com/didi/corerpc/rpcerr"
 	"github.com/didi/corerpc/transport"
 )
 
@@ -41,9 +43,9 @@ type poller interface {
 
 // connState holds per-connection state.
 type connState struct {
-	conn     net.Conn
-	writeCh  chan writeMsg
-	mu       sync.Mutex // protects conn reads (single reader per conn, but kept for safety)
+	conn    net.Conn
+	writeCh chan writeMsg
+	mu      sync.Mutex // protects conn reads (single reader per conn, but kept for safety)
 }
 
 type writeMsg struct {
@@ -72,9 +74,13 @@ func (t *Transport) ListenAndServe(ctx context.Context, opts transport.ServerTra
 		workerCount = t.workers
 	}
 
-	ln, err := net.Listen("tcp", opts.Address)
-	if err != nil {
-		return fmt.Errorf("reactor transport: listen %s: %w", opts.Address, err)
+	ln := opts.Listener
+	if ln == nil {
+		var err error
+		ln, err = net.Listen("tcp", opts.Address)
+		if err != nil {
+			return fmt.Errorf("reactor transport: listen %s: %w", opts.Address, err)
+		}
 	}
 	defer ln.Close()
 
@@ -190,7 +196,11 @@ func (t *Transport) subReactorLoop(
 				var flags uint8
 				if herr != nil {
 					flags = 0x01
-					rspPayload = []byte(herr.Error())
+					var re *rpcerr.Error
+					if !errors.As(herr, &re) {
+						re = rpcerr.FromError(herr)
+					}
+					rspPayload = rpcerr.Encode(re)
 				}
 				cs.writeCh <- writeMsg{
 					data: rspPayload,

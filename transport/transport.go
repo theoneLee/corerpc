@@ -1,12 +1,16 @@
 package transport
 
-import "context"
+import (
+	"context"
+	"net"
+)
 
 // ServerTransportOptions holds options for server-side transport.
 type ServerTransportOptions struct {
 	Address     string
 	Handler     Handler
-	WorkerCount int // used by pool and reactor transports
+	WorkerCount int          // used by pool and reactor transports
+	Listener    net.Listener // if non-nil, skip net.Listen and use this directly
 }
 
 // ClientTransportOptions holds options for client-side transport.

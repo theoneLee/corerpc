@@ -96,7 +96,7 @@ func TestRecoveryFilter(t *testing.T) {
 	if !errors.Is(err, fmt.Errorf("%w", err)) {
 		// just check it's non-nil with the right message
 	}
-	if err.Error() != "panic recovered: something went wrong" {
+	if err.Error() != "rpcerr(202): panic recovered: something went wrong" {
 		t.Errorf("unexpected error message: %v", err)
 	}
 }

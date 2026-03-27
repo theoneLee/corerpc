@@ -3,13 +3,16 @@ package server
 import (
 	"context"
 	"fmt"
+	"net"
 	"net/http"
+	"sync"
 
 	"github.com/didi/corerpc/codec"
 	"github.com/didi/corerpc/filter"
 	"github.com/didi/corerpc/filter/builtin"
 	"github.com/didi/corerpc/protocol"
 	protohttp "github.com/didi/corerpc/protocol/http"
+	"github.com/didi/corerpc/rpcerr"
 	"github.com/didi/corerpc/transport"
 
 	"google.golang.org/protobuf/proto"
@@ -57,6 +60,14 @@ type Service struct {
 
 	// httpAddress is non-empty when an HTTP listener should also be started.
 	httpAddress string
+
+	// drainWg tracks in-flight requests for graceful shutdown.
+	drainWg sync.WaitGroup
+
+	// listener is the bound TCP listener for the binary protocol.
+	listener net.Listener
+	// httpListener is the bound TCP listener for HTTP.
+	httpListener net.Listener
 }
 
 // NewService creates a Service.
@@ -85,27 +96,78 @@ func WithHTTP(address string) ServiceOption {
 	return func(s *Service) { s.httpAddress = address }
 }
 
+// Listener returns the bound TCP listener for the binary protocol.
+// Only valid after Serve has been called.
+func (s *Service) Listener() net.Listener { return s.listener }
+
+// HTTPListener returns the bound TCP listener for HTTP.
+// Only valid after Serve has been called (and only when WithHTTP is used).
+func (s *Service) HTTPListener() net.Listener { return s.httpListener }
+
+// DrainWait waits for all in-flight requests to complete.
+func (s *Service) DrainWait() { s.drainWg.Wait() }
+
+// bind pre-binds the TCP listeners. Called by Serve (and by ServeWithRestart
+// which may inject inherited listeners first).
+func (s *Service) bind(rpcLn, httpLn net.Listener) (net.Listener, net.Listener, error) {
+	var err error
+	if rpcLn == nil {
+		rpcLn, err = net.Listen("tcp", s.address)
+		if err != nil {
+			return nil, nil, fmt.Errorf("service %q: listen %s: %w", s.desc.ServiceName, s.address, err)
+		}
+	}
+	s.listener = rpcLn
+
+	if s.httpAddress != "" && httpLn == nil {
+		httpLn, err = net.Listen("tcp", s.httpAddress)
+		if err != nil {
+			rpcLn.Close()
+			return nil, nil, fmt.Errorf("service %q: listen http %s: %w", s.desc.ServiceName, s.httpAddress, err)
+		}
+	}
+	s.httpListener = httpLn
+	return rpcLn, httpLn, nil
+}
+
 // Serve starts the service transports and blocks.
 func (s *Service) Serve(ctx context.Context) error {
+	return s.serveWithListeners(ctx, nil, nil)
+}
+
+// serveWithListeners starts the service using pre-bound listeners (may be nil to bind fresh).
+func (s *Service) serveWithListeners(ctx context.Context, rpcLn, httpLn net.Listener) error {
 	if s.transport == nil {
 		return fmt.Errorf("service %q: no transport set", s.desc.ServiceName)
 	}
 
+	rpcLn, httpLn, err := s.bind(rpcLn, httpLn)
+	if err != nil {
+		return err
+	}
+
 	errCh := make(chan error, 2)
+
+	// Wrap the handler to track in-flight requests.
+	handler := func(ctx context.Context, payload []byte) ([]byte, error) {
+		s.drainWg.Add(1)
+		defer s.drainWg.Done()
+		return s.handleRaw(ctx, payload)
+	}
 
 	// Start binary protocol transport.
 	go func() {
 		errCh <- s.transport.ListenAndServe(ctx, transport.ServerTransportOptions{
-			Address: s.address,
-			Handler: s.handleRaw,
+			Address:  s.address,
+			Handler:  handler,
+			Listener: rpcLn,
 		})
 	}()
 
 	// Optionally start HTTP transport.
-	if s.httpAddress != "" {
+	if s.httpAddress != "" && httpLn != nil {
 		httpHandler := &protohttp.Handler{Dispatcher: s.dispatchHTTP}
 		httpSrv := &http.Server{
-			Addr:    s.httpAddress,
 			Handler: httpHandler,
 		}
 		go func() {
@@ -113,7 +175,7 @@ func (s *Service) Serve(ctx context.Context) error {
 			httpSrv.Shutdown(context.Background())
 		}()
 		go func() {
-			if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			if err := httpSrv.Serve(httpLn); err != nil && err != http.ErrServerClosed {
 				errCh <- err
 			}
 		}()
@@ -141,7 +203,7 @@ func (s *Service) handleRaw(ctx context.Context, payload []byte) ([]byte, error)
 	// service/method envelope. We unpack it here.
 	svcName, methodName, body, err := decodeEnvelope(payload)
 	if err != nil {
-		return nil, fmt.Errorf("service: decode envelope: %w", err)
+		return nil, rpcerr.Newf(rpcerr.CodeInvalidFrame, "service: decode envelope: %s", err)
 	}
 
 	_ = svcName // already routed by the transport address
@@ -184,17 +246,17 @@ func (s *Service) dispatch(ctx context.Context, req interface{}) ([]byte, error)
 
 	md, ok := s.methods[methodName]
 	if !ok {
-		return nil, fmt.Errorf("service: method %q not found", methodName)
+		return nil, rpcerr.Newf(rpcerr.CodeMethodNotFound, "method %q not found", methodName)
 	}
 
 	// Build the filter chain.
 	finalHandler := filter.Handler(func(ctx context.Context, req interface{}) (interface{}, error) {
 		pbReq := md.NewRequest()
 		if err := codec.DefaultSerializer.Unmarshal(body, pbReq); err != nil {
-			return nil, fmt.Errorf("service: unmarshal request: %w", err)
+			return nil, rpcerr.Newf(rpcerr.CodeUnmarshal, "service: unmarshal request: %s", err)
 		}
 		return md.Handler(ctx, pbReq)
-	})
+	}) //TODO 更详细一些，搞清楚这里的参数传递。
 
 	chain := filter.Chain(s.filters, finalHandler)
 	rsp, err := chain(ctx, body)
@@ -204,9 +266,13 @@ func (s *Service) dispatch(ctx context.Context, req interface{}) ([]byte, error)
 
 	pbRsp, ok := rsp.(proto.Message)
 	if !ok {
-		return nil, fmt.Errorf("service: handler returned non-proto response")
+		return nil, rpcerr.Newf(rpcerr.CodeMarshal, "service: handler returned non-proto response")
 	}
-	return codec.DefaultSerializer.Marshal(pbRsp)
+	result, err := codec.DefaultSerializer.Marshal(pbRsp)
+	if err != nil {
+		return nil, rpcerr.Newf(rpcerr.CodeMarshal, "service: marshal response: %s", err)
+	}
+	return result, nil
 }
 
 // decodeEnvelope mirrors the corerpc protocol package's internal function.

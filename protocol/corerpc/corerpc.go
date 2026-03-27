@@ -1,7 +1,8 @@
 // Package corerpc implements the CoreRPC binary protocol.
 //
 // The request payload is encoded as:
-//   [ServiceLen(2)][Service][MethodLen(2)][Method][Body...]
+//
+//	[ServiceLen(2)][Service][MethodLen(2)][Method][Body...]
 package corerpc
 
 import (
@@ -12,6 +13,7 @@ import (
 
 	"github.com/didi/corerpc/codec"
 	"github.com/didi/corerpc/protocol"
+	"github.com/didi/corerpc/rpcerr"
 )
 
 // Protocol implements protocol.Protocol for the CoreRPC binary protocol.
@@ -50,7 +52,8 @@ func (p *Protocol) EncodeResponse(ctx context.Context, w io.Writer, rsp *protoco
 	var flags uint8
 	if rsp.Err != "" {
 		flags = 0x01
-		payload = []byte(rsp.Err)
+		e := &rpcerr.Error{Code: rpcerr.Code(rsp.ErrCode), Message: rsp.Err}
+		payload = rpcerr.Encode(e)
 	}
 	return p.codec.WriteFrame(w, payload, codec.FrameMeta{
 		ReqID:   rsp.ReqID,
@@ -79,7 +82,9 @@ func (p *Protocol) DecodeResponse(r io.Reader) (*protocol.Response, error) {
 	}
 	rsp := &protocol.Response{ReqID: msg.ReqID}
 	if msg.Flags&0x01 != 0 {
-		rsp.Err = string(msg.Payload)
+		e := rpcerr.Decode(msg.Payload)
+		rsp.ErrCode = uint32(e.Code)
+		rsp.Err = e.Message
 	} else {
 		rsp.Payload = msg.Payload
 	}

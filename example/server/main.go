@@ -1,6 +1,7 @@
 // Example server: registers the HelloService on both CoreRPC binary protocol
 // (TCP :8000) and HTTP (:8080), using the goroutine transport.
 // Demonstrates the Recovery filter catching a panic in PanicHello.
+// Send SIGUSR2 to trigger a hot restart (fd inheritance, zero downtime).
 package main
 
 import (
@@ -36,6 +37,8 @@ func panicHandler(ctx context.Context, req proto.Message) (proto.Message, error)
 }
 
 func main() {
+	log.Printf("CoreRPC server starting, PID=%d (send SIGUSR2 to hot-restart)", os.Getpid())
+
 	desc := server.ServiceDesc{
 		ServiceName: "HelloService",
 		Methods: []server.MethodDesc{
@@ -68,7 +71,7 @@ func main() {
 	defer cancel()
 
 	log.Println("CoreRPC server listening on :8000 (binary) and :8080 (HTTP)")
-	if err := srv.Serve(ctx); err != nil {
+	if err := srv.ServeWithRestart(ctx); err != nil {
 		log.Fatal(err)
 	}
 }

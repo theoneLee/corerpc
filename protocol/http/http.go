@@ -6,12 +6,15 @@ package http
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
 
 	"github.com/didi/corerpc/protocol"
+	"github.com/didi/corerpc/rpcerr"
 )
 
 // Handler wraps a protocol.Handler dispatcher as an http.Handler.
@@ -45,13 +48,50 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		Payload:     body,
 	}
 
+	// h.Dispatcher -> Service.dispatchHTTP
 	rspPayload, err := h.Dispatcher(r.Context(), req)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeJSONError(w, err)
 		return
 	}
 
 	w.Header().Set("Content-Type", "application/protobuf")
 	w.WriteHeader(http.StatusOK)
 	w.Write(rspPayload)
+}
+
+// writeJSONError writes a structured JSON error body with an appropriate HTTP status.
+func writeJSONError(w http.ResponseWriter, err error) {
+	var re *rpcerr.Error
+	if !errors.As(err, &re) {
+		re = rpcerr.FromError(err)
+	}
+
+	status := codeToHTTPStatus(re.Code)
+	body, _ := json.Marshal(struct {
+		Code    uint32 `json:"code"`
+		Message string `json:"message"`
+	}{Code: uint32(re.Code), Message: re.Message})
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	w.Write(body)
+}
+
+// codeToHTTPStatus maps an rpcerr.Code to an HTTP status code.
+func codeToHTTPStatus(c rpcerr.Code) int {
+	switch {
+	case c == 0:
+		return http.StatusOK
+	case c <= 99:
+		return http.StatusBadRequest
+	case c <= 199:
+		return http.StatusNotFound
+	case c <= 299:
+		return http.StatusInternalServerError
+	case c < rpcerr.CodeBusinessBase:
+		return http.StatusInternalServerError
+	default:
+		return http.StatusOK
+	}
 }
