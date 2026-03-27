@@ -15,6 +15,7 @@ import (
 	"github.com/didi/corerpc/rpcerr"
 	"github.com/didi/corerpc/transport"
 
+	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -221,6 +222,7 @@ type dispatchReq = struct {
 	ServiceName string
 	MethodName  string
 	Payload     []byte
+	UseJSON     bool
 }
 
 // dispatchHTTP adapts a *protocol.Request to the internal dispatch method.
@@ -229,16 +231,18 @@ func (s *Service) dispatchHTTP(ctx context.Context, req *protocol.Request) ([]by
 		ServiceName: req.ServiceName,
 		MethodName:  req.MethodName,
 		Payload:     req.Payload,
+		UseJSON:     req.UseJSON,
 	})
 }
 
 func (s *Service) dispatch(ctx context.Context, req interface{}) ([]byte, error) {
 	var svcName, methodName string
 	var body []byte
+	var useJSON bool
 
 	switch r := req.(type) {
 	case *dispatchReq:
-		svcName, methodName, body = r.ServiceName, r.MethodName, r.Payload
+		svcName, methodName, body, useJSON = r.ServiceName, r.MethodName, r.Payload, r.UseJSON
 	default:
 		return nil, fmt.Errorf("service: unknown request type %T", req)
 	}
@@ -252,8 +256,14 @@ func (s *Service) dispatch(ctx context.Context, req interface{}) ([]byte, error)
 	// Build the filter chain.
 	finalHandler := filter.Handler(func(ctx context.Context, req interface{}) (interface{}, error) {
 		pbReq := md.NewRequest()
-		if err := codec.DefaultSerializer.Unmarshal(body, pbReq); err != nil {
-			return nil, rpcerr.Newf(rpcerr.CodeUnmarshal, "service: unmarshal request: %s", err)
+		if useJSON {
+			if err := protojson.Unmarshal(body, pbReq); err != nil {
+				return nil, rpcerr.Newf(rpcerr.CodeUnmarshal, "service: unmarshal JSON request: %s", err)
+			}
+		} else {
+			if err := codec.DefaultSerializer.Unmarshal(body, pbReq); err != nil {
+				return nil, rpcerr.Newf(rpcerr.CodeUnmarshal, "service: unmarshal request: %s", err)
+			}
 		}
 		return md.Handler(ctx, pbReq)
 	}) //TODO 更详细一些，搞清楚这里的参数传递。
@@ -267,6 +277,13 @@ func (s *Service) dispatch(ctx context.Context, req interface{}) ([]byte, error)
 	pbRsp, ok := rsp.(proto.Message)
 	if !ok {
 		return nil, rpcerr.Newf(rpcerr.CodeMarshal, "service: handler returned non-proto response")
+	}
+	if useJSON {
+		result, err := protojson.Marshal(pbRsp)
+		if err != nil {
+			return nil, rpcerr.Newf(rpcerr.CodeMarshal, "service: marshal JSON response: %s", err)
+		}
+		return result, nil
 	}
 	result, err := codec.DefaultSerializer.Marshal(pbRsp)
 	if err != nil {

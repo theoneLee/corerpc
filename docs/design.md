@@ -393,85 +393,113 @@ The parent waits at most `drainTimeout` (30 s) for in-flight handlers to finish.
   codec.Unmarshal → pbRsp
 ```
 
+
 ```
-HTTP Protocol Data Flow
+Http protocol data flow
 
-  [Client]                                    [Server]
-    pbReq
-    │ codec.Marshal              → proto bytes (raw protobuf-encoded request)
-    │
-    │  HTTP Request:
-    │  POST /{ServiceName}/{MethodName} HTTP/1.1
-    │  Content-Type: application/protobuf
-    │
-    │  ┌─────────────────────────────────────────────────────────────┐
-    │  │ POST /HelloService/SayHello HTTP/1.1                        │
-    │  │ Host: localhost:8080                                        │
-    │  │ Content-Type: application/protobuf                         │
-    │  │ Content-Length: N                                          │
-    │  │                                                             │
-    │  │ <proto bytes>  (raw serialized pbReq, no envelope)         │
-    │  └─────────────────────────────────────────────────────────────┘
-    │
-    ├─── TCP/HTTP ──────────────────────────────────────────────────►
-    │                                          net/http.ServeMux
-    │                                          protohttp.Handler.ServeHTTP
-    │                                            strings.SplitN(path) → ServiceName, MethodName
-    │                                            io.ReadAll(r.Body)   → proto bytes
-    │                                            build protocol.Request{ServiceName, MethodName,
-  Payload}
-    │                                            h.Dispatcher(ctx, req)  [= Service.dispatchHTTP]
-    │                                              dispatch(body)
-    │                                                filter.Chain
-    │                                                codec.Unmarshal → MethodHandler
-    │                                                codec.Marshal(rsp) → proto bytes
-    │
-    │  Normal response (HTTP 200):
-    │  ┌─────────────────────────────────────────────────────────────┐
-    │  │ HTTP/1.1 200 OK                                             │
-    │  │ Content-Type: application/protobuf                         │
-    │  │                                                             │
-    │  │ <proto bytes>  (raw serialized pbRsp)                      │
-    │  └─────────────────────────────────────────────────────────────┘
-    │
-    │  Error response:
-    │  ┌─────────────────────────────────────────────────────────────┐
-    │  │ HTTP/1.1 {mapped status}                                    │
-    │  │ Content-Type: application/json                             │
-    │  │                                                             │
-    │  │ {"code": N, "message": "..."}                              │
-    │  └─────────────────────────────────────────────────────────────┘
-    │  HTTP status mapping:
-    │    code 0           → 200 OK
-    │    code 1–99        → 400 Bad Request    (codec errors)
-    │    code 100–199     → 404 Not Found      (routing errors)
-    │    code 200–299     → 500 Internal Error (internal errors)
-    │    code ≥10000      → 200 OK             (business errors)
-    │
-    │◄── TCP/HTTP ──────────────────────────────────────────────────
-    │
-    http.Response body
-    codec.Unmarshal → pbRsp
+[Client]                                          [Server]
+pbReq
+│
+│ ── Path A: Content-Type: application/protobuf ──────────────────────────────────────
+│
+│  proto.Marshal(pbReq) → proto bytes
+│
+│  ┌──────────────────────────────────────────────────────────────────────────────┐
+│  │ POST /HelloService/SayHello HTTP/1.1                                         │
+│  │ Content-Type: application/protobuf                                           │
+│  │ Content-Length: N                                                            │
+│  │                                                                              │
+│  │ <proto bytes>   (raw protobuf, no envelope, no frame header)                 │
+│  └──────────────────────────────────────────────────────────────────────────────┘
+│
+│ ── Path B: Content-Type: application/json ───────────────────────────────────────
+│
+│  protojson.Marshal(pbReq) → JSON bytes
+│
+│  ┌──────────────────────────────────────────────────────────────────────────────┐
+│  │ POST /HelloService/SayHello HTTP/1.1                                         │
+│  │ Content-Type: application/json                                               │
+│  │ Content-Length: N                                                            │
+│  │                                                                              │
+│  │ {"name":"World"}                                                             │
+│  └──────────────────────────────────────────────────────────────────────────────┘
+│
+├─── TCP/HTTP ────────────────────────────────────────────────────────────────────►
+│                                          net/http.ServeMux
+│                                          protohttp.Handler.ServeHTTP
+│                                            r.Method == POST ?
+│                                            strings.SplitN(path) → ServiceName, MethodName
+│                                            io.ReadAll(r.Body)   → body bytes
+│                                            useJSON = contains(Content-Type,"application/json")
+│                                            protocol.Request{..., UseJSON: useJSON}
+│                                            h.Dispatcher(ctx, req)  [= Service.dispatchHTTP]
+│                                              dispatchReq{..., UseJSON: useJSON}
+│                                              dispatch(ctx, req)
+│                                                filter.Chain
+│                                                if useJSON → protojson.Unmarshal(body,pbReq)
+│                                                else       → codec.DefaultSerializer.Unmarshal
+│                                                md.Handler(ctx, pbReq) → pbRsp
+│                                                if useJSON → protojson.Marshal(pbRsp)   → JSON bytes
+│                                                else       → codec.DefaultSerializer.Marshal → proto bytes
+│
+│  Normal response — Path A (proto binary):
+│  ┌──────────────────────────────────────────────────────────────────────────────┐
+│  │ HTTP/1.1 200 OK                                                              │
+│  │ Content-Type: application/protobuf                                           │
+│  │                                                                              │
+│  │ <proto bytes>                                                                │
+│  └──────────────────────────────────────────────────────────────────────────────┘
+│
+│  Normal response — Path B (JSON):
+│  ┌──────────────────────────────────────────────────────────────────────────────┐
+│  │ HTTP/1.1 200 OK                                                              │
+│  │ Content-Type: application/json                                               │
+│  │                                                                              │
+│  │ {"message":"Hello, World!"}                                                  │
+│  └──────────────────────────────────────────────────────────────────────────────┘
+│
+│  Error response (both paths — always JSON):
+│  ┌──────────────────────────────────────────────────────────────────────────────┐
+│  │ HTTP/1.1 {mapped status}                                                     │
+│  │ Content-Type: application/json                                               │
+│  │                                                                              │
+│  │ {"code": N, "message": "..."}                                                │
+│  └──────────────────────────────────────────────────────────────────────────────┘
+│  HTTP status mapping:
+│    code 0         → 200 OK
+│    code 1–99      → 400 Bad Request    (codec/unmarshal errors)
+│    code 100–199   → 404 Not Found      (routing errors)
+│    code 200–299   → 500 Internal Error (internal/marshal errors)
+│    code ≥10000    → 200 OK             (business errors)
+│
+│◄── TCP/HTTP ────────────────────────────────────────────────────────────────────
+│
+if useJSON → protojson.Unmarshal(body, pbRsp)
+else       → codec.DefaultSerializer.Unmarshal(body, pbRsp)
 
-  Key differences vs binary protocol:
 
-  ┌──────────────────┬─────────────────────────────────────┬─────────────────────────────────┐
-  │    Dimension     │          Binary (CoreRPC)           │              HTTP               │
-  ├──────────────────┼─────────────────────────────────────┼─────────────────────────────────┤
-  │ Framing          │ 13-byte header + envelope           │ HTTP headers + URL path         │
-  ├──────────────────┼─────────────────────────────────────┼─────────────────────────────────┤
-  │ Service/Method   │ Envelope:                           │ URL path: /{Svc}/{Meth}         │
-  │ routing          │ [SvcLen][Svc][MethLen][Meth]        │                                 │
-  ├──────────────────┼─────────────────────────────────────┼─────────────────────────────────┤
-  │ Request ID       │ ReqID(4) in frame header            │ None (HTTP request/response     │
-  │                  │                                     │ pairing)                        │
-  ├──────────────────┼─────────────────────────────────────┼─────────────────────────────────┤
-  │ Error encoding   │ Flags=0x01 + [ErrCode(4)][message]  │ JSON {"code":N,"message":"..."} │
-  │                  │ in body                             │  + HTTP status                  │
-  ├──────────────────┼─────────────────────────────────────┼─────────────────────────────────┤
-  │ Success body     │ Raw proto bytes                     │ Raw proto bytes (same)          │
-  ├──────────────────┼─────────────────────────────────────┼─────────────────────────────────┤
-  │ No envelope      │ No — binary body only after         │ No — body is raw proto directly │
-  │ wrapper          │ stripping frame+envelope            │                                 │
-  └──────────────────┴─────────────────────────────────────┴─────────────────────────────────┘
+
+Key differences vs binary (CoreRPC) protocol:
+┌──────────────┬───────────────────────────────┬────────────────────────┬──────────────────┐
+│  Dimension   │       Binary (CoreRPC)        │     HTTP/protobuf      │    HTTP/JSON     │
+├──────────────┼───────────────────────────────┼────────────────────────┼──────────────────┤
+│ Transport    │ 13-byte header + envelope     │ HTTP headers           │ HTTP headers     │
+│ framing      │                               │                        │                  │
+├──────────────┼───────────────────────────────┼────────────────────────┼──────────────────┤
+│ Service/Meth │ [SvcLen(2)][Svc][MethLen(2)][ │ URL path /{Svc}/{Meth} │ URL path         │
+│ od routing   │ Meth] in body                 │                        │ /{Svc}/{Meth}    │
+├──────────────┼───────────────────────────────┼────────────────────────┼──────────────────┤
+│ Request ID   │ ReqID(4) in frame header      │ None                   │ None             │
+├──────────────┼───────────────────────────────┼────────────────────────┼──────────────────┤
+│ Body         │ proto.Marshal /               │ proto.Marshal /        │ protojson.Marsha │
+│ serializer   │ proto.Unmarshal               │ proto.Unmarshal        │ l / protojson.Un │
+│              │                               │                        │ marshal          │
+├──────────────┼───────────────────────────────┼────────────────────────┼──────────────────┤
+│ Success      │                               │                        │                  │
+│ response     │ raw proto bytes               │ raw proto bytes        │ JSON object      │
+│ body         │                               │                        │                  │
+├──────────────┼───────────────────────────────┼────────────────────────┼──────────────────┤
+│ Error        │ Flags=0x01 +                  │ {"code":N,"message":". │ same             │
+│ response     │ [ErrCode(4)BE][message]       │ .."} + HTTP status     │                  │
+└──────────────┴───────────────────────────────┴────────────────────────┴──────────────────┘
 ```

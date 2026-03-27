@@ -1,7 +1,7 @@
 // Package http provides an HTTP protocol adapter for CoreRPC.
 //
 // URL convention:  POST /{ServiceName}/{MethodName}
-// Content-Type: application/protobuf (request and response bodies are raw protobuf bytes)
+// Content-Type: application/protobuf or application/json
 package http
 
 import (
@@ -42,10 +42,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	useJSON := strings.Contains(r.Header.Get("Content-Type"), "application/json")
 	req := &protocol.Request{
 		ServiceName: parts[0],
 		MethodName:  parts[1],
 		Payload:     body,
+		UseJSON:     useJSON,
 	}
 
 	// h.Dispatcher -> Service.dispatchHTTP
@@ -55,7 +57,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/protobuf")
+	if useJSON {
+		w.Header().Set("Content-Type", "application/json")
+	} else {
+		w.Header().Set("Content-Type", "application/protobuf")
+	}
 	w.WriteHeader(http.StatusOK)
 	w.Write(rspPayload)
 }

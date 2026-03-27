@@ -12,6 +12,7 @@ type Request struct {
 	ServiceName string
 	MethodName  string
 	Payload     []byte // serialized request body
+	UseJSON     bool   // true when the caller used Content-Type: application/json
 }
 
 // Response is the protocol-agnostic outgoing response.
